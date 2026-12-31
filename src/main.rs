@@ -25,6 +25,59 @@ const CMD_TYPE_ACK: u32 = 2;
 
 const CHUNK_SIZE: usize = 0x10_0000; // 1 MiB
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Ru,
+    En,
+}
+
+impl Lang {
+    fn t<'a>(self, ru: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Lang::Ru => ru,
+            Lang::En => en,
+        }
+    }
+
+    fn config_path() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/dbibackend-mac/lang"))
+    }
+
+    fn load() -> Self {
+        if let Some(p) = Self::config_path() {
+            if let Ok(s) = std::fs::read_to_string(p) {
+                let s = s.trim();
+                if s.eq_ignore_ascii_case("en") {
+                    return Lang::En;
+                }
+                if s.eq_ignore_ascii_case("ru") {
+                    return Lang::Ru;
+                }
+            }
+        }
+        for key in ["LC_ALL", "LANG"] {
+            if let Ok(val) = std::env::var(key) {
+                if val.to_ascii_lowercase().starts_with("ru") {
+                    return Lang::Ru;
+                }
+            }
+        }
+        Lang::En
+    }
+
+    fn save(self) {
+        if let Some(p) = Self::config_path() {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(p, match self {
+                Lang::Ru => "ru\n",
+                Lang::En => "en\n",
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SharedState {
     files: Arc<Mutex<BTreeMap<String, PathBuf>>>,
@@ -305,6 +358,7 @@ struct DbiApp {
     last_bytes: u64,
     last_tick: Instant,
     speed_mbps: f64,
+    lang: Lang,
 }
 
 impl DbiApp {
@@ -314,6 +368,7 @@ impl DbiApp {
             last_bytes: 0,
             last_tick: Instant::now(),
             speed_mbps: 0.0,
+            lang: Lang::load(),
         }
     }
 }
@@ -346,12 +401,28 @@ impl eframe::App for DbiApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("DBIBackend для macOS (Rust + libusb)");
+            let lang = self.lang;
+            ui.horizontal(|ui| {
+                ui.heading(lang.t("DBIBackend для macOS (Rust + libusb)", "DBIBackend for macOS (Rust + libusb)"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = match lang {
+                        Lang::Ru => "RU / EN",
+                        Lang::En => "EN / RU",
+                    };
+                    if ui.button(toggle_label).clicked() {
+                        self.lang = match self.lang {
+                            Lang::Ru => Lang::En,
+                            Lang::En => Lang::Ru,
+                        };
+                        self.lang.save();
+                    }
+                });
+            });
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!running, |ui| {
-                    if ui.button("Добавить файлы (.nsp/.nsz/.xci)").clicked() {
+                    if ui.button(lang.t("Добавить файлы (.nsp/.nsz/.xci)", "Add Files (.nsp/.nsz/.xci)")).clicked() {
                         if let Some(paths) = rfd::FileDialog::new()
                             .add_filter("Switch Packages", &["nsp", "nsz", "xci", "xcz"])
                             .pick_files()
@@ -361,25 +432,25 @@ impl eframe::App for DbiApp {
                             }
                         }
                     }
-                    if ui.button("Добавить папку").clicked() {
+                    if ui.button(lang.t("Добавить папку", "Add Folder")).clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             self.state.add_path(&dir);
                         }
                     }
-                    if ui.button("Очистить").clicked() {
+                    if ui.button(lang.t("Очистить", "Clear")).clicked() {
                         self.state.files.lock().unwrap().clear();
                     }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
-                        if ui.button("Остановить").clicked() {
+                        if ui.button(lang.t("Остановить", "Stop")).clicked() {
                             self.state.running.store(false, Ordering::Relaxed);
                         }
                     } else {
                         let has_files = !self.state.files.lock().unwrap().is_empty();
                         if ui
-                            .add_enabled(has_files, egui::Button::new("Запустить сервер"))
+                            .add_enabled(has_files, egui::Button::new(lang.t("Запустить сервер", "Start Server")))
                             .clicked()
                         {
                             self.state.bytes_sent.store(0, Ordering::Relaxed);
@@ -397,9 +468,12 @@ impl eframe::App for DbiApp {
             let cur_file = self.state.current_file.lock().unwrap().clone();
             let status_text = if connected {
                 format!(
-                    "Подключён | Передано: {:.1} МБ | {:.1} МБ/с{}",
+                    "{}: {:.1} {} | {:.1} {}{}",
+                    lang.t("Подключён | Передано", "Connected | Sent"),
                     total_mb,
+                    lang.t("МБ", "MB"),
                     self.speed_mbps,
+                    lang.t("МБ/с", "MB/s"),
                     if cur_file.is_empty() {
                         String::new()
                     } else {
@@ -407,33 +481,42 @@ impl eframe::App for DbiApp {
                     }
                 )
             } else if running {
-                "Ожидание Switch (DBI → Install title from DBIbackend)...".to_string()
+                lang.t(
+                    "Ожидание Switch (DBI → Install title from DBIbackend)...",
+                    "Waiting for Switch (DBI → Install title from DBIbackend)...",
+                )
+                .to_string()
             } else {
-                "Остановлен — можно перетащить файлы или папку прямо в окно".to_string()
+                lang.t(
+                    "Остановлен — можно перетащить файлы или папку прямо в окно",
+                    "Stopped — drag and drop files or folders here",
+                )
+                .to_string()
             };
             ui.label(status_text);
             ui.separator();
 
-            ui.label("Очередь файлов:");
+            ui.label(lang.t("Очередь файлов:", "File Queue:"));
             egui::ScrollArea::vertical()
                 .id_salt("files_scroll")
                 .max_height(150.0)
                 .show(ui, |ui| {
                     let files = self.state.files.lock().unwrap();
                     if files.is_empty() {
-                        ui.weak("Пусто (перетащи .nsp/.nsz/.xci сюда)");
+                        ui.weak(lang.t("Пусто (перетащи .nsp/.nsz/.xci сюда)", "Empty (drop .nsp/.nsz/.xci here)"));
                     } else {
+                        let unit = lang.t("ГБ", "GB");
                         for (name, path) in files.iter() {
                             let size_gb = std::fs::metadata(path)
                                 .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
                                 .unwrap_or(0.0);
-                            ui.label(format!("• {name}  ({size_gb:.2} ГБ)"));
+                            ui.label(format!("• {name}  ({size_gb:.2} {unit})"));
                         }
                     }
                 });
 
             ui.separator();
-            ui.label("Лог:");
+            ui.label(lang.t("Лог:", "Log:"));
             egui::ScrollArea::vertical()
                 .id_salt("log_scroll")
                 .stick_to_bottom(true)
